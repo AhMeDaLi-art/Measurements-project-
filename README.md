@@ -1,142 +1,216 @@
-# Measurements Project – Motor Monitoring Station
+# Motor Station
 
-An ESP32-based station that **measures** the current and speed (RPM) of a DC motor, **controls** it remotely (on/off, speed, direction), and shows everything live in a **web dashboard** over MQTT.
+Remote motor control and monitoring over MQTT. An **ESP32** drives a 12 V DC motor through an H-bridge and measures its speed, current and vibration. A single-page **web app** (`MotorStation_App.html`) shows the readings live, records them to CSV, and lets one authorised "owner" control the motor from any browser.
 
 ```
- DC motor ── H-bridge ── ESP32 ── Wi-Fi ── MQTT broker ── MotorStation_App.html (browser)
-              ▲            ▲
-        ACS712-20A   IR sensor
-          sensor       (RPM)
+ ESP32 (motor + sensors)  <--  MQTT over broker.emqx.io  -->  Web app (browser)
+        TCP :1883                                               WebSocket TLS :8084
 ```
+
+---
 
 ## Features
 
-- **Current measurement** with aACS712-20A (100 mV/A), averaged and filtered, with a stored calibration gain.
-- **Reads 0 mA when the motor is stopped** (zero is forced after the PWM has been off for 1 s, and the zero point is re-measured automatically while idle).
-- **RPM measurement** with an IR sensor and a 4-arm fan, averaged over a sliding 30 s window.
-- **Remote control** of the motor: on/off, duty cycle (0–100 %), direction.
-- **Secure owner control**: commands are signed with HMAC-SHA256 and protected against replay. Only one owner at a time, and the motor stops if the owner session is lost.
-- **Live web dashboard** (single HTML file, no installation) with status, controls, event log and **CSV recording**.
+**Firmware (ESP32)**
+- Motor control: on/off, PWM duty 0-100 %, forward/reverse.
+- Safe direction change: the motor is stopped and held off for 1.5 s before it may run in the new direction.
+- Measurements, all averaged over 2 s windows:
+  - Motor current (hall current sensor, 100 mV/A).
+  - Speed in RPM (IR sensor and a 4-arm fan, sliding 5 s window).
+  - Vibration (piezo + MCP6002, AC RMS in mV).
+- Zero-current auto-calibration at start-up, and re-tracking while the motor is idle.
+- 16x2 I2C LCD showing the same values that are sent to the web app.
+- Secure owner control: HMAC-SHA256 signed commands with a one-time nonce (replay protection). The key never travels over MQTT.
+- Fail-safe: the motor stops if the owner session expires (12 s without a command or heartbeat) or is released.
+- MQTT "last will": the broker publishes `offline` if the ESP32 drops off.
+- Serial commands for current-gain calibration.
 
-## Repository contents
+**Web app**
+- Live readings: speed, motor current, applied PWM, vibration.
+- Status banner: RUNNING / STOPPED / SENSOR FAULT / DATA STALE / CONTROLLER OFFLINE.
+- Data recording to CSV (opens in Excel or Google Sheets).
+- Control panel: take/release control, state, speed slider with quick buttons, direction.
+- Large **STOP MOTOR** button always visible.
+- Event log, light/dark theme, mobile-friendly.
+- Single HTML file, no build step (loads `mqtt.js` from a CDN).
 
-| Path | Description |
-|---|---|
-| `Measurments_proj/` | ESP32 firmware (Arduino sketch `Measurments_proj.ino`) |
-| `MotorStation_App.html` | Web dashboard – open it in any modern browser |
-| `LICENSE` | MIT license |
+---
 
 ## Hardware
 
-- ESP32 38 Pin development board
-- ACS712-20A
-- H-bridge motor driver (ENA / IN1 / IN2)
-- DC motor 12V with Gearbox
-- IR sensor
-- Resistors for the ACS712 voltage divider: 14.5 kΩ and 22 kΩ (plus 1 kΩ in series with the ADC pin)
-- Capacitors for fining the ACS712 reading 
-
-### Pin mapping
-
-| Function | ESP32 pin |
+| Part | Role |
 |---|---|
-| ACS712 (after divider) | GPIO 36 (ADC1) |
-| IR sensor (RPM) | GPIO 39 |
-| Motor PWM (H-bridge ENA) | GPIO 22 |
-| Motor direction IN1 | GPIO 26 |
-| Motor direction IN2 | GPIO 27 |
+| ESP32 (38-pin) | Main controller |
+| 12 V DC motor + H-bridge | Motor and driver (ENA = PWM, IN1/IN2 = direction) |
+| Hall current sensor (100 mV/A, 2.5 V zero) | Motor current |
+| IR sensor + 4-arm fan | Speed (one pulse per arm) |
+| Piezo + MCP6002 (biased at 1.65 V) | Vibration |
+| 16x2 LCD with I2C backpack (0x27) | Local display |
+| 2 x 7805 regulators | 5 V rails |
+| 3S pack (3 x 3.7 V cells) | Power |
 
-The sensor output (about 2.5 V at zero current when powered from 5 V) is scaled down by the 14.5 kΩ / 22 kΩ divider (ratio ≈ 0.603) so it stays within the ESP32 ADC range.
+### ESP32 pins
 
-## Firmware setup
+| Function | GPIO | Notes |
+|---|---|---|
+| Current sensor | 36 | ADC1, through a 14.5 k / 22 k divider (+ 1 k) |
+| IR sensor | 39 | Input only, interrupt on RISING |
+| Vibration | 34 | ADC1, signal centred at 1.65 V |
+| Motor PWM (ENA) | 32 | |
+| Motor IN1 | 26 | |
+| Motor IN2 | 27 | |
+| LCD SDA | 33 | I2C |
+| LCD SCL | 25 | I2C |
 
-1. Install the **ESP32 board package** in the Arduino IDE (a recent version – the sketch uses `analogWrite`).
-2. Install the **PubSubClient** library (by Nick O'Leary) from the Library Manager. `Preferences` and `mbedtls` are built into the ESP32 core.
-3. Open `Measurments_proj/Measurments_proj.ino` and edit these lines:
+> The current sensor output (about 2.5 V at zero) is scaled down by the divider so it never exceeds the ESP32 ADC range. Keep the motor stopped at power-up so the zero point can be calibrated.
 
+---
+
+## Software setup
+
+### Firmware
+
+1. Install the **ESP32 board package** in the Arduino IDE.
+2. Install these libraries from the Library Manager:
+   - `PubSubClient` by Nick O'Leary
+   - `LiquidCrystal I2C` by Frank de Brabander
+3. Open the sketch and edit the settings at the top:
    ```cpp
    const char* WIFI_SSID     = "your-wifi-name";
    const char* WIFI_PASSWORD = "your-wifi-password";
-   const char* OWNER_KEY     = "a-long-random-secret";   // 16+ characters recommended
+   const char* OWNER_KEY     = "a-long-random-string";   // 16+ characters
    ```
+   If `OWNER_KEY` is empty (`""`), remote control is disabled and the station is spectator-only.
+4. If the LCD stays blank, change its address from `0x27` to `0x3F`.
+5. Select your ESP32 board, upload, and open the Serial Monitor at **115200** baud.
 
-   If `OWNER_KEY` is left empty (`""`), the motor cannot be controlled remotely (monitoring only).
-4. Select your ESP32 board, upload, and open the Serial Monitor at **115200 baud**.
+### Web app
 
-## Web dashboard
+No installation needed. Open `MotorStation_App.html` in a browser (or host it on any static web server). It needs internet access to load the MQTT library and reach the broker.
 
-1. Open `MotorStation_App.html` in your browser.
-2. Press **Connect** – the page connects to the MQTT broker and shows live values.
-3. To control the motor, enter the same `OWNER_KEY` you set in the firmware to take control.
-4. Use **Record** to log the readings and download them as a CSV file when you stop.
+---
 
-The dashboard marks data as **stale** if no message arrives for 12 s (the firmware publishes every 4 s).
+## MQTT configuration
 
-### CSV columns
+Both sides must use the same broker and topics.
+
+| Setting | Firmware | Web app |
+|---|---|---|
+| Broker | `broker.emqx.io:1883` (TCP) | `wss://broker.emqx.io:8084/mqtt` |
+| Telemetry topic | `motorstation/demo-k7q2/telemetry` | same |
+| Status topic | `motorstation/demo-k7q2/status` | same |
+| Command topic | `motorstation/demo-k7q2/cmd` | same |
+
+> **Important:** `broker.emqx.io` is a public test broker with no login, so anyone who guesses your topics can read your telemetry. Change `demo-k7q2` to your own random string **in both the firmware and the web app**. Commands are protected by the HMAC key, but the telemetry is not encrypted.
+
+---
+
+## How to use
+
+1. Power the ESP32. Wait until the Serial Monitor shows `WiFi: connected` and `MQTT: connected`.
+2. Open the web app and press **Connect**. The banner changes to *Connected* and live data appears.
+3. Type the **owner key** (the same as `OWNER_KEY` in the firmware) and press **Take control**.
+4. Set the **direction**, move the **speed** slider, then press **Running**. The speed applies only while the state is *Running*.
+5. Press **STOP MOTOR** at any time to stop immediately.
+6. Press **Release control** (or close the page) when you finish. The motor stops automatically.
+
+Only one owner session can be active at a time. If another session holds control, wait about 12 s for its lease to expire.
+
+### Recording data
+
+Press **Start recording**, and **Stop & save CSV** when done (or **Save CSV** to download it again). Columns:
 
 `timestamp, elapsed_s, state, direction, command_pwm_pct, applied_pwm_pct, speed_rpm, current_mA, vibration_mg, sensor_fault`
 
-(`vibration_mg` is empty – there is no vibration sensor on this board.)
+---
 
-## MQTT
+## Telemetry format
 
-The firmware and the dashboard must use the same broker and topics. By default they use the public test broker `broker.emqx.io` (ESP32: TCP port 1883, browser: secure WebSocket port 8084).
-
-| Topic | Direction | Content |
-|---|---|---|
-| `motorstation/demo-k7q2/telemetry` | ESP32 → app | JSON with current, RPM, duty, direction, state |
-| `motorstation/demo-k7q2/status` | ESP32 → app | `online` / `offline` (last will) |
-| `motorstation/demo-k7q2/cmd` | app → ESP32 | signed owner commands |
-
-> The broker is public. Change `demo-k7q2` to your own unique string **in both** the sketch and `MotorStation_App.html` so nobody else uses your topics.
-
-### Telemetry example
+The ESP32 publishes a JSON message every 2 s, and immediately after each command:
 
 ```json
-{"rpm":1200,"rw":0,"cur":73,"duty":100,"mode":0,"dir":0,"flags":0,"target":0,
- "on":1,"cd":100,"own":1,"n":"1a2b3c4d","ack":1001,"res":0}
+{"rpm":1200,"rw":0,"cur":85,"vib":12,"duty":50,"mode":0,"dir":0,"flags":0,"target":0,
+ "on":1,"cd":50,"own":1,"n":"1a2b3c4d","ack":1234,"res":0}
 ```
 
-`cur` is the current in mA, `rpm` is `null` while the 30 s RPM window is still filling (`rw` = seconds left), and `flags` bit 0 means the current sensor is out of range (wiring problem).
+| Field | Meaning |
+|---|---|
+| `rpm` | Speed in RPM (`null` while the 5 s window is warming up) |
+| `rw` | Warm-up seconds left |
+| `cur` | Motor current, mA |
+| `vib` | Vibration (RMS) |
+| `duty` | PWM duty currently applied, % |
+| `cd` | PWM duty commanded by the owner, % |
+| `dir` | Direction: 0 forward, 1 reverse |
+| `on` | Motor state: 1 running, 0 stopped |
+| `own` | 1 if an owner session is active |
+| `flags` | Bit 0 = current sensor out of range |
+| `n` | Nonce to use in the next command |
+| `ack` / `res` | ID and result of the last command |
 
-### Owner commands
+Result codes (`res`): `0` OK, `1` bad key or format, `2` another owner is active, `3` stale nonce, `4` invalid operation or value.
 
-Format: `id|sid|op|val|nonce|hmac`, where `hmac` is HMAC-SHA256 of the first five fields using `OWNER_KEY`. The key itself is never sent, and the nonce changes after every accepted command so captured commands cannot be replayed.
+---
 
-Operations: `hb` (heartbeat / login), `rel` (release control), `on`, `off`, `duty` (0–100), `dir` (0 = forward, 1 = reverse).
+## Command protocol
 
-Safety behaviour:
+Commands are sent as text on the `cmd` topic:
 
-- Owner session expires after **12 s** without a command or heartbeat → the motor stops.
-- After a direction change the motor pauses for **1.5 s** (it is never reversed while spinning).
+```
+id|sid|op|val|nonce|hmac
+```
 
-## How the measurements work
+- `id`: increasing command number (the ESP32 echoes it in `ack`).
+- `sid`: session ID (1-12 letters/digits).
+- `op`: one of `hb` (heartbeat/login), `rel` (release), `on`, `off`, `duty` (0-100), `dir` (0 or 1).
+- `val`: the value for the operation (`0` when not used).
+- `nonce`: the latest nonce from telemetry. It changes after every accepted command, so a captured command cannot be replayed.
+- `hmac`: `HMAC-SHA256(OWNER_KEY, "id|sid|op|val|nonce")` as 64 hex characters.
 
-### Current
+The web app sends a heartbeat every 4 s while you hold control, to keep the 12 s lease alive.
 
-- The ADC is sampled every 200 µs; 100 samples form a 20 ms window (trimmed mean – the 20 lowest and 20 highest samples are dropped).
-- The 20 ms values are collected for **4 s**, trimmed again (20 % at each end), converted to current using 100 mV/A, and multiplied by the calibration gain.
-- The zero point is measured at power-up (motor stopped) and re-tracked while the motor is idle.
-- Readings below **10 mA** are reported as 0, and the reading is forced to 0 mA once the PWM has been off for 1 s.
+---
 
-### RPM
+## Serial commands (calibration)
 
-- One pulse per fan arm (4 per revolution), with 2 ms debounce.
-- RPM is averaged over the last **30 s**; it shows as "warming up" until 30 s of pulses are available.
-- No pulse for 0.5 s → RPM = 0.
-
-## Calibrating the current reading
-
-The default gain (`CURRENT_GAIN_DEFAULT = 1.81`) was set from a reference measurement of the motor. To fine-tune it with your own setup, use these Serial Monitor commands (line ending: **New Line**):
+Open the Serial Monitor at 115200 baud with line ending set to **New Line**:
 
 | Command | Action |
 |---|---|
-| `g73` | With the motor running at a known load, make the reading equal 73 mA (use your multimeter value). Wait ~8 s after starting the motor. The gain is saved in flash. |
-| `gr` | Reset the gain to the default |
+| `g75` | With the motor running at a known load, make the current reading equal 75 mA (saved in flash) |
+| `gr` | Reset the current gain to the default |
 | `z` | Re-measure the zero point (motor must be stopped) |
 
-At startup the Serial Monitor prints the gain currently in use.
+---
 
-## License
+## Safety
 
-Released under the [MIT License](LICENSE).
+- Keep the motor **stopped at power-up** so the current-sensor zero is calibrated correctly.
+- The motor is **off at power-up** until the owner turns it on.
+- The motor stops automatically when the owner session expires or is released.
+- Direction changes always include a 1.5 s coast pause. Never reverse a spinning motor directly.
+- Use a strong, private `OWNER_KEY` and your own topic names.
+
+---
+
+## Troubleshooting
+
+| Problem | Check |
+|---|---|
+| LCD blank | Change address `0x27` to `0x3F`; check SDA = GPIO33, SCL = GPIO25 |
+| Web app stays on "Waiting" | ESP32 powered and connected to WiFi? Same topics in both files? |
+| "Wrong owner key" | The key in the web app must match `OWNER_KEY` exactly |
+| "Another session is in control" | Wait about 12 s, then take control again |
+| SENSOR FAULT banner | Current sensor wiring or divider; the ADC reading is near 0 V or saturated |
+| RPM shows "warming up" | Normal for the first 5 s after the motor starts |
+| Current reads wrong | Calibrate the zero with `z` (motor stopped) and the gain with `g<mA>` |
+
+---
+
+## Project files
+
+| File | Description |
+|---|---|
+| `MotorStation.ino` | ESP32 firmware |
+| `MotorStation_App.html` | Web app (monitoring, control, CSV recording) |
+| `README.md` | This file |
